@@ -1,6 +1,6 @@
 <!--
   Shodh · शोध — An offline systematic literature review desk
-  Version 1.1.0
+  Version 1.1.1
 
   Copyright 2026 Tanuj Namboodri
 
@@ -26,6 +26,9 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src blob: 'sha256-9GY0F5z5N+bQMjiOTTdKsfvEjzbH9vhgzsSuQ4gLB/g=' 'sha256-UFrxfOO1qOO3gWB/Ta6rfYF6SH8UDbLS8wE485yD54A=' 'sha256-t5ZWjH07IjDjFymBCHwhW3+BoSQYvwm+xYDVEaWSTFk=' 'sha256-waO74kDXxP2CVfj2xOPhHkWZABar/6/v3Y2PFqtHURk='; worker-src blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; connect-src 'self' blob: http://localhost:* http://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="shodh-build" content="1.1.1">
+<meta name="shodh-version" content="1.1.1">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Shodh — Literature Review Desk</title>
 <style>
@@ -301,8 +304,6 @@ kbd{font-family:var(--mono);font-size:11px;background:var(--paper);border:1px so
   color:var(--muted); font-size:12.5px; line-height:1.6;
 }.gw footer code{font-family:var(--mono); font-size:.92em}@media(prefers-reduced-motion:reduce){}@media print{.gw .transport, .gw .side, .gw .progress{display:none}.gw .chapter{display:block !important; page-break-inside:avoid; margin-bottom:30px}}
 </style>
-<meta name="shodh-build" content="1.1.0">
-<meta name="shodh-version" content="1.1.0">
 </head>
 <body>
 <header class="masthead">
@@ -414,6 +415,22 @@ var LR = (function () {
     return nt.split(' ').sort().join(' ');
   }
 
+  // Same title is not proof of the same paper ("Editorial"). True when the
+  // records disagree on DOI or, if a DOI is missing, on first author or year.
+  function nameTokens(r) {
+    return String((r.authors && r.authors[0]) || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+      .split(/[^\p{L}]+/u).filter(function (w) { return w.length > 1; });
+  }
+  function maybeDifferent(a, b) {
+    if (a.doi && b.doi) return a.doi !== b.doi;
+    if (a.year && b.year && Math.abs(Number(a.year) - Number(b.year)) > 1) return true;
+    var x = nameTokens(a), y = nameTokens(b);
+    return !!(x.length && y.length && !x.some(function (w) { return y.indexOf(w) >= 0; }));
+  }
+  function markedDifferent(a, b) {
+    return (a.notDup || []).indexOf(b.id) >= 0 || (b.notDup || []).indexOf(a.id) >= 0;
+  }
+
   // returns {exact:[{keep,dup,why}], fuzzy:[{a,b,sim}]}
   function findDuplicates(refs) {
     var exact = [], fuzzy = [];
@@ -423,6 +440,7 @@ var LR = (function () {
     var byDoi = new Map();
     active.forEach(function (r) {
       if (!r.doi) return;
+      if (byDoi.has(r.doi) && markedDifferent(byDoi.get(r.doi), r)) return;
       if (byDoi.has(r.doi)) { exact.push({ keep: byDoi.get(r.doi).id, dup: r.id, why: 'same DOI' }); claimed.add(r.id); }
       else byDoi.set(r.doi, r);
     });
@@ -432,14 +450,20 @@ var LR = (function () {
       if (claimed.has(r.id)) return;
       var nt = normTitle(r.title);
       if (!nt) return;
-      if (byTitle.has(nt)) { exact.push({ keep: byTitle.get(nt).id, dup: r.id, why: 'identical title' }); claimed.add(r.id); }
-      else byTitle.set(nt, r);
+      var group = byTitle.get(nt);
+      if (!group) { byTitle.set(nt, [r]); return; }
+      var open = group.filter(function (g) { return !markedDifferent(g, r); });
+      var twin = open.find(function (g) { return !maybeDifferent(g, r); });
+      if (twin) { exact.push({ keep: twin.id, dup: r.id, why: 'identical title' }); claimed.add(r.id); return; }
+      // ask about the first one only, so 50 editorials give 49 questions, not 1225
+      if (open[0] === group[0]) fuzzy.push({ a: group[0].id, b: r.id, sim: 1 });
+      group.push(r);
     });
 
     // fuzzy: sorted-neighbour windows on (a) title order (b) sorted-token order
     var cands = active
       .filter(function (r) { return !claimed.has(r.id); })
-      .map(function (r) { return { id: r.id, nt: normTitle(r.title) }; })
+      .map(function (r) { return { id: r.id, r: r, nt: normTitle(r.title) }; })
       .filter(function (c) { return c.nt.length >= 12; });
 
     var seen = new Set();
@@ -452,6 +476,7 @@ var LR = (function () {
       for (var i = 0; i < list.length; i++) {
         var lim = Math.min(list.length, i + 1 + K);
         for (var j = i + 1; j < lim; j++) {
+          if (markedDifferent(list[i].r, list[j].r)) continue;
           var s = titleSim(list[i].nt, list[j].nt);
           if (s >= 0.90 && s < 1) {
             var pk = list[i].id < list[j].id ? list[i].id + '|' + list[j].id : list[j].id + '|' + list[i].id;
@@ -646,7 +671,7 @@ var LR = (function () {
     var refs = [];
     for (var i = 1; i < rows.length; i++) {
       var row = rows[i];
-      var get = function (f) { return col[f] !== undefined ? String(row[col[f]] || '') : ''; };
+      var get = function (f) { return col[f] !== undefined ? String(row[col[f]] || '').replace(/^'(?=[=+\-@\t\r])/, '') : ''; };
       var title = get('title').trim();
       if (!title) continue;
       refs.push(makeRef({
@@ -776,6 +801,65 @@ var LR = (function () {
     var exc = votes.filter(function (v) { return v === 'exclude'; }).length;
     if (inc && exc) return 'conflict';
     return inc ? 'include' : 'exclude';
+  }
+
+  // ---------- backups come from outside: keep only known fields, with the right type ----------
+  var VOTES = ['include', 'exclude', 'maybe'];
+  function str(v) { return typeof v === 'string' ? v : (typeof v === 'number' && isFinite(v)) ? String(v) : ''; }
+  function num(v) { return (typeof v === 'number' && isFinite(v) && Math.abs(v) < 8.64e15) ? v : 0; }
+  function isObj(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+  function safeId(v) { return typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(v) && !(v in {}); }
+  function strList(v) { return (Array.isArray(v) ? v : []).map(str).filter(Boolean); }
+  function cleanRequired(v) { return parseInt(v, 10) === 2 ? 2 : 1; }
+  // Only addresses the page's security policy allows, i.e. a model on this computer.
+  function isLocalUrl(u) { return /^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?\/?$/i.test(String(u || '')); }
+  function cleanVote(d, allowed) {
+    if (!isObj(d) || allowed.indexOf(d.vote) < 0) return null;
+    var o = { vote: d.vote };
+    if (d.by !== undefined) o.by = safeId(d.by) ? d.by : '';
+    ['reason', 'via', 'rule'].forEach(function (k) { if (d[k] !== undefined) o[k] = str(d[k]); });
+    o.at = num(d.at);
+    return o;
+  }
+  function cleanRef(x) {
+    var r = makeRef({ title: str(x.title), authors: strList(x.authors), year: str(x.year), journal: str(x.journal), doi: str(x.doi), abstract: str(x.abstract), keywords: strList(x.keywords), source: str(x.source) });
+    if (safeId(x.id)) r.id = x.id;
+    r.addedAt = num(x.addedAt);
+    if (x.status === 'duplicate') { r.status = 'duplicate'; r.dupOf = safeId(x.dupOf) ? x.dupOf : null; }
+    if (x._why !== undefined) r._why = str(x._why);
+    if (isObj(x.decisions)) Object.keys(x.decisions).forEach(function (k) {
+      var d = safeId(k) && cleanVote(x.decisions[k], VOTES);
+      if (d) r.decisions[k] = d;
+    });
+    r.final = cleanVote(x.final, VOTES);
+    r.ft = cleanVote(x.ft, ['include', 'exclude']);
+    if (isObj(x.pdf)) r.pdf = { name: str(x.pdf.name), pages: num(x.pdf.pages), chars: num(x.pdf.chars), at: num(x.pdf.at) };
+    if (Array.isArray(x.notes)) r.notes = x.notes.filter(isObj).map(function (n) {
+      var o = { id: safeId(n.id) ? n.id : uid() };
+      if (typeof n.seq === 'number' && isFinite(n.seq)) o.seq = n.seq;
+      o.text = str(n.text); o.quote = str(n.quote); o.source = str(n.source); o.by = safeId(n.by) ? n.by : ''; o.at = num(n.at);
+      return o;
+    });
+    if (Array.isArray(x.notDup)) r.notDup = x.notDup.filter(safeId);
+    return r;
+  }
+  // -> { project, refs, reviewers, settings, skipped } or null when it is not a Shodh backup
+  function cleanBackup(d) {
+    if (!isObj(d) || !isObj(d.project) || !Array.isArray(d.refs)) return null;
+    var seen = new Set(), p = d.project;
+    var refs = d.refs.filter(isObj).map(cleanRef);
+    refs.forEach(function (r) { if (seen.has(r.id)) r.id = uid(); seen.add(r.id); });
+    var people = new Set();
+    var reviewers = (Array.isArray(d.reviewers) ? d.reviewers : []).filter(function (v) {
+      if (!isObj(v) || !safeId(v.id) || people.has(v.id)) return false;
+      people.add(v.id); return true;
+    }).map(function (v) { return { id: v.id, name: str(v.name) || 'Reviewer' }; });
+    return {
+      project: { name: str(p.name) || 'Restored review', question: str(p.question), type: str(p.type), domain: str(p.domain), createdAt: num(p.createdAt) },
+      refs: refs, reviewers: reviewers,
+      settings: { required: cleanRequired(isObj(d.settings) ? d.settings.required : 1) },
+      skipped: d.refs.length - refs.length
+    };
   }
 
   // ---------- keyword screening (pure) ----------
@@ -941,6 +1025,8 @@ var LR = (function () {
 
   function csvCell(v) {
     v = String(v == null ? '' : v);
+    // A spreadsheet would run a cell that starts like a formula. Plain numbers are left alone.
+    if (/^[=+\-@\t\r]/.test(v) && !/^[+-]?\d+(\.\d+)?$/.test(v)) v = "'" + v;
     return /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
   }
   function toCSV(rows) {
@@ -1094,7 +1180,8 @@ var LR = (function () {
 
   return {
     tokenize: tokenize, normTitle: normTitle, normDoi: normDoi, yearOf: yearOf, esc: esc, uid: uid,
-    makeRef: makeRef, levenshtein: levenshtein, titleSim: titleSim, findDuplicates: findDuplicates,
+    makeRef: makeRef, levenshtein: levenshtein, titleSim: titleSim, findDuplicates: findDuplicates, maybeDifferent: maybeDifferent,
+    cleanBackup: cleanBackup, cleanRequired: cleanRequired, isLocalUrl: isLocalUrl,
     parseRIS: parseRIS, parseBibTeX: parseBibTeX, cleanTex: cleanTex, parseCSVRaw: parseCSVRaw, csvToRefs: csvToRefs,
     chunkPages: chunkPages, BM25: BM25, NBRanker: NBRanker, computeVerdict: computeVerdict,
     prismaCounts: prismaCounts, prismaSVG: prismaSVG, wrapText: wrapText,
@@ -1286,7 +1373,9 @@ function openProjectRecord(rec) {
 }
 function applyProjectDefaults() {
   if (!S.settings) S.settings = { required: 1 };
+  S.settings.required = LR.cleanRequired(S.settings.required);
   if (!S.settings.llm) S.settings.llm = { url: 'http://localhost:11434', model: '', enabled: false };
+  if (!LR.isLocalUrl(S.settings.llm.url)) S.settings.llm.enabled = false;
   if (S.project) { if (!S.project.type) S.project.type = 'Systematic Review'; if (!S.project.domain) S.project.domain = 'Not Applicable'; }
 }
 function loadState() {
@@ -1457,7 +1546,8 @@ function paintBuildStamp() {
 }
 
 // ============================================================
-// SUPPORT LINK  —  edit this one line, nothing else.
+// SUPPORT LINK  —  edit this one line, then run: python3 tools/update_csp.py
+// (the security policy at the top of this file only allows the exact script text)
 // Paste the page where people can support you, e.g.
 //   'https://ko-fi.com/yourname'
 //   'https://paypal.me/yourname'
@@ -1768,7 +1858,7 @@ function reviewersPanel() {
   var addName = h('input', { placeholder: 'Reviewer name', style: 'max-width:220px' });
   return h('div', { class: 'panel panel-pad' }, [
     h('div', { class: 'mono muted', style: 'font-size:11px;letter-spacing:1.5px;text-transform:uppercase;margin-bottom:6px', text: 'Reviewers (blind screening)' }),
-    h('p', { class: 'muted', style: 'font-size:13px;margin:0 0 14px', html: 'Each reviewer screens independently and cannot see others\u2019 votes on a record until it is decided. Records with ' + S.settings.required + ' vote(s) resolve automatically; disagreements go to <b>Conflicts</b>.' }),
+    h('p', { class: 'muted', style: 'font-size:13px;margin:0 0 14px', html: 'Each reviewer screens independently and cannot see others\u2019 votes on a record until it is decided. Records with ' + LR.cleanRequired(S.settings.required) + ' vote(s) resolve automatically; disagreements go to <b>Conflicts</b>.' }),
     h('div', { class: 'rowlist' }, rows),
     h('div', { class: 'field', style: 'margin-top:14px' }, [
       h('label', { text: 'Votes required to resolve a record' }),
@@ -1903,23 +1993,23 @@ function restoreFromJSON(input) {
   var text = input;
   var d;
   try { d = JSON.parse(text); } catch (e) { toast('That file is not valid JSON'); return; }
-  if (!d || !d.project || !Array.isArray(d.refs)) { toast('Not a Shodh backup (needs project + refs)'); return; }
+  d = LR.cleanBackup(d);
+  if (!d) { toast('Not a Shodh backup (needs project + refs)'); return; }
   persist(); // save whatever is currently open first
   var keepLlm = (S.settings && S.settings.llm) ? S.settings.llm : { url: 'http://localhost:11434', model: '', enabled: false };
   S.projectId = newProjectId();
   S.project = d.project;
   S.refs = d.refs;
-  S.reviewers = (d.reviewers && d.reviewers.length) ? d.reviewers : [{ id: 'rev1', name: 'Reviewer' }];
+  S.reviewers = d.reviewers.length ? d.reviewers : [{ id: 'rev1', name: 'Reviewer' }];
   S.activeReviewer = S.reviewers[0].id;
-  S.settings = d.settings || { required: 1 };
-  if (!S.settings.llm) S.settings.llm = keepLlm;
+  S.settings = { required: d.settings.required, llm: keepLlm }; // the AI address never comes from the file
   applyProjectDefaults();
   resetTransientState();
   markDuplicatesAuto();
   recomputeVerdicts();
   persist();
   refreshProjects().then(function () { go('dashboard'); });
-  toast('Restored "' + ((S.project && S.project.name) || 'review') + '" \u2014 ' + S.refs.length + ' records');
+  toast('Restored "' + ((S.project && S.project.name) || 'review') + '" \u2014 ' + S.refs.length + ' records' + (d.skipped ? ' (' + d.skipped + ' unreadable skipped)' : ''));
 }
 function finishImport(added, errors, status) {
   status.innerHTML = '<span class="spin"></span> Detecting duplicates…';
@@ -1957,7 +2047,7 @@ function viewDedupe(v) {
   if (!S.project) { requireProject(v); return; }
   _dedupeSeen = true;
   v.appendChild(h('h2', { class: 'section', text: 'Duplicate detection' }));
-  v.appendChild(h('p', { class: 'lede', html: 'Exact matches (same DOI or identical title) are removed automatically. Fuzzy matches — near-identical titles, often spelling or formatting variants — are <b>suggestions</b> for you to confirm; nothing fuzzy is removed without your click.' }));
+  v.appendChild(h('p', { class: 'lede', html: 'Records with the same DOI, or the same title and no sign of being different papers, are removed automatically. Near-identical titles, and identical titles with a different DOI, first author or year, are <b>suggestions</b>: nothing there is removed without your click.' }));
 
   var removed = S.refs.filter(function (r) { return r.status === 'duplicate'; });
   var fuzzy = (S._fuzzy || []).filter(function (p) {
@@ -1975,7 +2065,7 @@ function viewDedupe(v) {
       var b = S.refs.find(function (r) { return r.id === p.b; });
       return h('div', { class: 'row', style: 'flex-direction:column;align-items:stretch' }, [
         h('div', { style: 'display:flex;justify-content:space-between;gap:10px;align-items:center;margin-bottom:8px' }, [
-          h('span', { class: 'mono', style: 'font-size:11px;color:var(--may)', text: Math.round(p.sim * 100) + '% title similarity' }),
+          h('span', { class: 'mono', style: 'font-size:11px;color:var(--may)', text: p.sim === 1 ? 'Same title, but the DOI, author or year differs' : Math.round(p.sim * 100) + '% title similarity' }),
           h('div', { class: 'inline-actions', style: 'margin:0' }, [
             h('button', { class: 'btn sm', onclick: function () { mergePair(b.id, a.id); } }, ['Merge → keep first']),
             h('button', { class: 'btn sm ghost', onclick: function () { dismissFuzzy(p); } }, ['Not a duplicate'])
@@ -1995,9 +2085,10 @@ function viewDedupe(v) {
       return h('div', { class: 'row dup-strike' }, [
         h('div', { class: 'rgrow' }, [
           h('div', { class: 'rtitle', text: r.title }),
-          h('div', { class: 'rsub', text: (r._why || 'duplicate') + (r.doi ? ' · ' + r.doi : '') })
+          h('div', { class: 'rsub', text: (r._why || 'duplicate') + (r.doi ? ' · ' + r.doi : '') }),
+          doubtful(r) ? h('div', { class: 'rsub', style: 'color:var(--may)', text: 'Check this one: the kept paper has a different DOI, author or year. Use Restore if it is another paper.' }) : null
         ]),
-        h('button', { class: 'btn sm ghost', onclick: function () { r.status = 'active'; r.dupOf = null; recomputeVerdicts(); persist(); render(); } }, ['Restore'])
+        h('button', { class: 'btn sm ghost', onclick: function () { markDifferent(r, r.dupOf); r.status = 'active'; r.dupOf = null; markDuplicatesAuto(); recomputeVerdicts(); persist(); render(); } }, ['Restore'])
       ]);
     });
     v.appendChild(h('div', { class: 'rowlist' }, rrows));
@@ -2007,12 +2098,23 @@ function viewDedupe(v) {
     h('button', { class: 'btn primary', onclick: function () { go('screen'); } }, ['Continue to screening →'])
   ]));
 }
+// remember "not a duplicate", so the pair is not flagged again at the next start
+function markDifferent(r, otherId) {
+  if (!otherId) return;
+  if (!r.notDup) r.notDup = [];
+  if (r.notDup.indexOf(otherId) < 0) r.notDup.push(otherId);
+}
+function doubtful(r) {
+  if (r._why !== 'identical title') return false;
+  var keep = S.refs.find(function (x) { return x.id === r.dupOf; });
+  return !!keep && LR.maybeDifferent(keep, r);
+}
 function pairLine(tag, r) {
   return h('div', { style: 'display:flex;gap:10px;align-items:baseline' }, [
     h('span', { class: 'mono', style: 'font-size:10px;color:var(--muted);width:14px', text: tag }),
     h('div', {}, [
       h('div', { style: 'font-family:var(--serif);font-size:14.5px', text: r.title }),
-      h('div', { class: 'rsub', text: (r.authors[0] || 'n/a') + (r.year ? ' · ' + r.year : '') + (r.source ? ' · ' + r.source : '') })
+      h('div', { class: 'rsub', text: (r.authors[0] || 'n/a') + (r.year ? ' · ' + r.year : '') + (r.doi ? ' · ' + r.doi : '') + (r.source ? ' · ' + r.source : '') })
     ])
   ]);
 }
@@ -2023,6 +2125,8 @@ function mergePair(dupId, keepId) {
   recomputeVerdicts(); persist(); render();
 }
 function dismissFuzzy(p) {
+  var ra = S.refs.find(function (r) { return r.id === p.a; });
+  if (ra) markDifferent(ra, p.b);
   S._fuzzy = (S._fuzzy || []).filter(function (x) { return !(x.a === p.a && x.b === p.b); });
   persist(); render();
 }
@@ -2197,7 +2301,7 @@ function openGuide() {
   if (GUIDE.open) return;
   var body = document.createElement('div');
   body.innerHTML = GUIDE_HTML;
-  var close = openModal('Guided walkthrough \u00b7 Shodh v1.1.0', body);
+  var close = openModal('Guided walkthrough \u00b7 Shodh v' + SHODH_VERSION, body);
   var overlay = document.querySelector('.modal-overlay');
   var mo = overlay ? overlay.querySelector('.modal') : null;
   if (mo) mo.classList.add('gw-modal');
@@ -2887,7 +2991,7 @@ function importPDFs(files, statusEl) {
         say('Reading PDF ' + (ix + 1) + ' of ' + files.length + ': ' + file.name);
         return file.arrayBuffer().then(function (buf) {
           var bytes = new Uint8Array(buf);
-          return window.pdfjsLib.getDocument({ data: bytes.slice(0) }).promise.then(function (pdf) {
+          return window.pdfjsLib.getDocument({ data: bytes.slice(0), isEvalSupported: false }).promise.then(function (pdf) {
             var pages = [], p1items = [];
             var inner = Promise.resolve();
             for (var p = 1; p <= pdf.numPages; p++) {
@@ -2954,7 +3058,7 @@ function attachPDF(r, file) {
     var reader = new FileReader();
     reader.onload = function () {
       var bytes = new Uint8Array(reader.result);
-      var task = window.pdfjsLib.getDocument({ data: bytes.slice(0) });
+      var task = window.pdfjsLib.getDocument({ data: bytes.slice(0), isEvalSupported: false });
       task.promise.then(function (pdf) {
         var pages = [];
         var seq = Promise.resolve();
@@ -3080,6 +3184,7 @@ function llmPanel() {
 function testOllama(url, modelSel) {
   var st = el('llmStatus');
   if (!url) { if (st) st.textContent = 'Enter the Ollama URL first.'; return; }
+  if (!LR.isLocalUrl(url)) { if (st) st.textContent = 'Shodh only connects to Ollama on this computer, e.g. http://localhost:11434. Your papers are never sent to another machine.'; return; }
   S.settings.llm.url = url;
   if (st) st.innerHTML = '<span class="spin"></span> contacting ' + LR.esc(url) + ' …';
   fetch(url.replace(/\/$/, '') + '/api/tags', { method: 'GET' })
@@ -3257,7 +3362,7 @@ function renderPdfPage(s) {
     });
     bytesPromise.then(function (bytes) {
       if (!bytes || !window.pdfjsLib) return;
-      var task = window.pdfjsLib.getDocument({ data: bytes.slice(0) });
+      var task = window.pdfjsLib.getDocument({ data: bytes.slice(0), isEvalSupported: false });
       return task.promise.then(function (pdf) {
         return pdf.getPage(s.page).then(function (page) {
           var canvas = el('srcCanvas'); if (!canvas) return;
@@ -3365,7 +3470,7 @@ function prismaSection() {
 
 // ================= EXPORT =================
 var SHODH_META = {
-  version: '1.1.0',
+  version: '1.1.1',
   title: 'Shodh: An offline literature-review desk for systematic reviews',
   author: 'Namboodri, Tanuj',
   year: '2026',            // year of THIS release, not the current year
